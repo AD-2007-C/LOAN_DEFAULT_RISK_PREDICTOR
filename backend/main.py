@@ -21,7 +21,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.credit_features import (FEATURE_COLS, RAW_CAT_COLS, RAW_NUM_COLS,
+from credit_features import (FEATURE_COLS, RAW_CAT_COLS, RAW_NUM_COLS,
                              CreditFeatureEngineer)
 
 # --- Compatibility shim -------------------------------------------------------

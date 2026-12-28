@@ -15,7 +15,7 @@ import requests
 import streamlit as st
 
 API_BASE = os.environ.get(
-    "API_URL", "https://loandefaultriskpredictor-production.up.railway.app"
+    "API_URL", "http://127.0.0.1:8000"
 ).rstrip("/")
 
 st.set_page_config(page_title="Loan Default Risk Predictor", page_icon="🏦", layout="wide")
