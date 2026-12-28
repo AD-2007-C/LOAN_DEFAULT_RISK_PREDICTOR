@@ -1,0 +1,11 @@
+{
+  "version": "v2-complete-rows",
+  "threshold": 0.37,
+  "cost_fn": 5.0,
+  "cost_fp": 1.0,
+  "scope": "Applications with property value (LTV), dtir1 and income recorded. Others are out of scope and should go to manual review.",
+  "test_metrics": {
+    "roc_auc": 0.7800500949994275,
+    "pr_auc": 0.5358379322472132
+  }
+}

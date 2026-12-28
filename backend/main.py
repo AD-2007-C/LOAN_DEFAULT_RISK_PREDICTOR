@@ -1,178 +1,177 @@
+"""
+app.py - FastAPI service for the loan default model.
+
+Run:    uvicorn app:app --reload
+Docs:   http://127.0.0.1:8000/docs
+
+Environment variables (all optional):
+    MODEL_PATH   default loan_defaulter_pipeline.joblib
+    META_PATH    default model_meta.json   (holds the decision threshold)
+    THRESHOLD    overrides the threshold from META_PATH (falls back to 0.5)
+"""
+import json
 import os
-from typing import Dict, Any, Optional
+import sys
+from contextlib import asynccontextmanager
+from typing import Optional, Union
+
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from backend.credit_features import (FEATURE_COLS, RAW_CAT_COLS, RAW_NUM_COLS,
+                             CreditFeatureEngineer)
+
+# --- Compatibility shim -------------------------------------------------------
+# Lets you load an OLD pickle that was saved while the class was defined inside
+# the notebook (`__main__.CreditFeatureEngineer`). Once you re-save the model
+# with `from credit_features import CreditFeatureEngineer` (see colab_save_cell.py)
+# this line is no longer needed, but it is harmless.
+sys.modules["__main__"].CreditFeatureEngineer = CreditFeatureEngineer
+# ------------------------------------------------------------------------------
+
+MODEL_PATH = os.environ.get("MODEL_PATH", "loan_defaulter_pipeline.joblib")
+META_PATH = os.environ.get("META_PATH", "model_meta.json")
+
+try:  # explanations are optional: the API still works without shap installed
+    import shap
+except ImportError:  # pragma: no cover
+    shap = None
 
 
-class LoanApplication(BaseModel):
-    # Continuous Numerical Inputs
-    loan_amount: float = Field(..., example=250000.0, description="Total requested loan principal amount ($ or ₹)")
-    income: float = Field(..., example=6500.0, description="Gross monthly income of the primary applicant")
-    term: float = Field(..., example=360.0, description="Loan repayment duration contract length in months")
-    Credit_Score: float = Field(..., example=720.0, description="Applicant credit worthiness score (typically 300-850)")
-    
-    # Nullable Numerical Inputs (Your engineered missingness paths will catch these if passed as None/null)
-    LTV: Optional[float] = Field(None, example=75.2, description="Loan-to-Value Ratio percentage. Pass null to simulate missingness.")
-    dtir1: Optional[float] = Field(None, example=38.5, description="Debt-to-Income Ratio percentage. Pass null to simulate missingness.")
-    
-    # Categorical Inputs (Must strictly pass exact string variants)
-    Neg_ammortization: str = Field("No", example="No", description="Options: 'Yes' or 'No'")
-    loan_limit: str = Field("cf", example="cf", description="Options: 'cf' (Conforming), 'ncf' (Non-Conforming), or 'Unknown'")
-    approv_in_adv: str = Field("nopre", example="nopre", description="Options: 'pre' (Pre-approved), 'nopre' (No pre-approval), or 'Unknown'")
-    age: str = Field("45-54", example="45-54", description="Options: '<25', '25-34', '35-44', '45-54', '55-64', '65-74', '>74', or 'Unknown'")
-    loan_purpose: str = Field("p1", example="p1", description="Options: 'p1', 'p2', 'p3', 'p4', or 'Unknown'")
-
-  
-app = FastAPI(
-    title="B.Tech Project: Loan Defaulter Prediction API",
-    description="A production-grade REST API serving an engineered XGBoost Binary Classifier.",
-    version="1.0.0"
-)
-
-# Declare global reference placeholders so our endpoints can access them later
-model_pipeline = None
+def _parent_feature(encoded_name: str) -> str:
+    """'cat__Neg_ammortization_neg_amm' -> 'Neg_ammortization'; 'num__LTV' -> 'LTV'."""
+    name = encoded_name.split("__", 1)[-1]
+    for col in RAW_CAT_COLS:
+        if name.startswith(col + "_"):
+            return col
+    return name
 
 
-@app.on_event("startup")
-def load_ml_artifacts():
-    global model_pipeline
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    pipe = joblib.load(MODEL_PATH)  # also reads plain pickle files
+    meta = {}
+    if os.path.exists(META_PATH):
+        with open(META_PATH) as f:
+            meta = json.load(f)
 
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    filename = os.path.join(BASE_DIR, "loan_default_pipeline.pkl")
+    columns = pipe.named_steps["preprocess"]
+    encoder = columns.named_transformers_["cat"].named_steps["onehot"]
 
-    print("\n--- Initializing Backend Server & Loading ML Pipeline ---")
-
-    if not os.path.exists(filename):
-        error_msg = (
-            f"CRITICAL ERROR: Missing pipeline file "
-            f"in '{os.getcwd()}'."
-        )
-        print(f"❌ {error_msg}")
-        raise RuntimeError(error_msg)
-
-    try:
-        model_pipeline = joblib.load(filename)
-
-        print(
-            "✅ SUCCESS: "
-            "'loan_default_pipeline.pkl' loaded smoothly into memory."
-        )
-
-    except Exception as e:
-        error_msg = (
-            "CRITICAL ERROR: Failed to deserialize pipeline. "
-            f"Details: {str(e)}"
-        )
-
-        print(f"❌ {error_msg}")
-        raise RuntimeError(error_msg)
-    
-    # ==========================================
-# COMPONENT 3: THE FEATURE ENGINEERING & ALIGNMENT ENGINE
-# ==========================================
-def create_features(raw_data):
-
-    df = pd.DataFrame([raw_data])
-
-    df["LTV_is_missing"] = df["LTV"].isnull().astype(float)
-
-    df["dti_missing"] = df["dtir1"].isnull().astype(float)
-
-    df["annual_income"] = df["income"] * 12
-
-    df["loan_income_ratio"] = np.where(
-        df["annual_income"] == 0,
-        np.nan,
-        df["loan_amount"] / df["annual_income"]
+    app.state.pipe = pipe
+    app.state.prep = pipe[:-1]  # everything except the model
+    app.state.threshold = float(os.environ.get("THRESHOLD", meta.get("threshold", 0.5)))
+    app.state.version = meta.get("version", "unversioned")
+    app.state.allowed = {
+        col: [str(v) for v in cats] for col, cats in zip(RAW_CAT_COLS, encoder.categories_)
+    }
+    app.state.feature_names = list(columns.get_feature_names_out())
+    app.state.explainer = (
+        shap.TreeExplainer(pipe.named_steps["model"]) if shap is not None else None
     )
+    yield
 
-    df["principal_to_income_ratio"] = np.where(
-        df["income"] == 0,
-        np.nan,
-        (df["loan_amount"] / df["term"]) / df["income"]
-    )
 
-    df["principal_to_income_ratio"] = np.where(
-        df["principal_to_income_ratio"] > 1.0,
-        1.0,
-        df["principal_to_income_ratio"]
-    )
+app = FastAPI(title="Loan Default Risk API", version="1.0", lifespan=lifespan)
 
-    return df[
-        [
-            'loan_amount',
-            'income',
-            'annual_income',
-            'term',
-            'LTV',
-            'dtir1',
-            'principal_to_income_ratio',
-            'loan_income_ratio',
-            'Credit_Score',
-            'LTV_is_missing',
-            'dti_missing',
-            'Neg_ammortization',
-            'loan_limit',
-            'approv_in_adv',
-            'age',
-            'loan_purpose'
-        ]
-    ]
 
+class Applicant(BaseModel):
+    loan_amount: float = Field(gt=0, examples=[250000])
+    # SCOPE: the model was trained only on applications with income, LTV and dtir1
+    # recorded, so all three are REQUIRED. Anything else belongs in manual review.
+    income: float = Field(gt=0, description="MONTHLY income, same unit as training data", examples=[6000])
+    term: float = Field(gt=0, description="Loan term in months", examples=[360])
+    Credit_Score: float = Field(ge=300, le=900, examples=[720])
+    LTV: float = Field(ge=0, description="Loan-to-value, percent", examples=[78.5])
+    dtir1: float = Field(ge=0, description="Debt-to-income ratio, percent", examples=[36])
+    Neg_ammortization: str = Field(examples=["not_neg"])
+    age: str = Field(examples=["35-44"])
+    loan_purpose: str = Field(examples=["p1"])
+    loan_limit: Optional[str] = Field(default=None, examples=["cf"])
+    approv_in_adv: Optional[str] = Field(default=None, examples=["nopre"])
+    Credit_Worthiness: Optional[str] = Field(default=None, examples=["l1"])
+
+
+class Reason(BaseModel):
+    feature: str
+    value: Optional[Union[float, str]] = None
+    shap_log_odds: float
+    effect: str
+
+
+class Prediction(BaseModel):
+    default_probability: float
+    decision: str
+    threshold: float
+    model_version: str
+    reasons: list[Reason] = []
+
+
+def to_frame(a: Applicant) -> pd.DataFrame:
+    d = a.model_dump()
+    # Training data had NaN in these two columns replaced by 'Unknown' BEFORE the
+    # pipeline, so the pipeline never learned to impute them. Mirror that here.
+    for c in ("loan_limit", "approv_in_adv"):
+        if d[c] is None:
+            d[c] = "Unknown"
+    row = pd.DataFrame([d])[FEATURE_COLS]
+    for c in RAW_NUM_COLS:
+        row[c] = pd.to_numeric(row[c], errors="coerce")
+    for c in RAW_CAT_COLS:
+        row[c] = row[c].astype(object).where(row[c].notna(), np.nan)
+    return row
+
+
+def _clean(v):
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return None
+    return float(v) if isinstance(v, (int, float, np.floating, np.integer)) else str(v)
 
 
 @app.get("/health")
-def health_check():
-    """
-    Lightweight health check endpoint. 
-    Used to verify that the server is alive and ML assets are successfully loaded.
-    """
-    if model_pipeline is not None :
-        return {"status": "healthy", "model_loaded": True, "message": "Ready for credit scoring."}
-    else:
-        raise HTTPException(status_code=500, detail="Server running but ML assets are missing.")
+def health():
+    return {"status": "ok", "model_version": app.state.version, "threshold": app.state.threshold,
+            "explanations": app.state.explainer is not None}
 
 
-@app.post("/predict")
-def predict_loan_default(payload: LoanApplication):
+@app.get("/schema")
+def schema():
+    """Valid values for each categorical field, read from the fitted encoder."""
+    return app.state.allowed
 
-    if model_pipeline is None:
-        raise HTTPException(
-            status_code=500,
-            detail="Inference Engine Error: Pipeline is not loaded."
-        )
 
-    try:
+@app.post("/predict", response_model=Prediction)
+def predict(applicant: Applicant, explain: bool = True, top_k: int = 5):
+    state = app.state
+    for col in RAW_CAT_COLS:
+        v = getattr(applicant, col)
+        if v is not None and v not in state.allowed[col]:
+            raise HTTPException(422, detail=f"{col}={v!r} is not valid. Allowed: {state.allowed[col]}")
 
-        raw_input_dict = payload.model_dump()
+    row = to_frame(applicant)
+    prob = float(state.pipe.predict_proba(row)[0, 1])
 
-        processed_df = create_features(raw_input_dict)
+    reasons = []
+    if explain and state.explainer is not None:
+        xt = state.prep.transform(row)
+        sv = np.asarray(state.explainer.shap_values(xt))[0]
+        grouped = {}
+        for name, val in zip(state.feature_names, sv):
+            p = _parent_feature(name)
+            grouped[p] = grouped.get(p, 0.0) + float(val)
+        engineered = state.pipe.named_steps["feature_engineering"].transform(row)
+        for feat, val in sorted(grouped.items(), key=lambda kv: -abs(kv[1]))[:top_k]:
+            raw = engineered.iloc[0][feat] if feat in engineered.columns else None
+            reasons.append(Reason(feature=feat, value=_clean(raw), shap_log_odds=round(val, 4),
+                                  effect="raises risk" if val > 0 else "lowers risk"))
 
-        probability_of_default = float(
-            model_pipeline.predict_proba(processed_df)[0][1]
-        )
-
-        prediction_code = (
-            1 if probability_of_default >= 0.5 else 0
-        )
-
-        return {
-            "risk_probability": round(probability_of_default, 4),
-            "prediction_code": prediction_code,
-            "action_taken":
-                "DENY (High Default Risk Profile)"
-                if prediction_code == 1
-                else
-                "APPROVE (Clean Risk Profile)",
-            "classification_threshold": 0.5
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Prediction failed: {str(e)}"
-        )
+    return Prediction(
+        default_probability=round(prob, 4),
+        decision="FLAG_FOR_REVIEW" if prob >= state.threshold else "APPROVE",
+        threshold=state.threshold,
+        model_version=state.version,
+        reasons=reasons,
+    )
