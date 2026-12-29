@@ -51,7 +51,7 @@ DECISION_TEXT = {"APPROVE": "Standard approval", "FLAG_FOR_REVIEW": "Refer for r
 
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_json(path: str):
-    """GET helper. Exceptions are not cached, so a sleeping backend can be retried."""
+
     r = requests.get(f"{API_BASE}{path}", timeout=30)
     r.raise_for_status()
     return r.json()
