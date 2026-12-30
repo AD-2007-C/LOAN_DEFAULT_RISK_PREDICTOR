@@ -13,6 +13,7 @@ import os
 import pandas as pd
 import requests
 import streamlit as st
+import plotly.graph_objects as go
 
 API_BASE = os.environ.get(
     "API_URL",
@@ -204,28 +205,136 @@ if st.button("🔍 Assess risk", use_container_width=True):
     show(tier_msg)
 
     # ---- explanation
-    st.subheader("What drove this estimate")
-    if reasons:
-        rows = [
-            {
-                "Factor": FRIENDLY.get(r["feature"], r["feature"]),
-                "Applicant value": LABELS.get(r["feature"], {}).get(r["value"], fmt_value(r["value"])),
-                "Effect": "⬆ raises risk" if r["shap_log_odds"] > 0 else "⬇ lowers risk",
-                "Impact": r["shap_log_odds"],
-            }
-            for r in reasons
-        ]
-        df_reasons = pd.DataFrame(rows)
-        st.dataframe(df_reasons[["Factor", "Applicant value", "Effect"]],
-                     hide_index=True, use_container_width=True)
-        st.bar_chart(df_reasons.set_index("Factor")["Impact"])
-        st.caption(
-            "Bars above zero push the risk up, bars below zero push it down. Units are "
-            "log-odds (SHAP values), so read the direction and relative size, not the number."
-        )
-    else:
-        st.write("No factor breakdown was returned for this request.")
+    
+# ---- SHAP explanation
+    st.divider()
+    st.subheader("Risk explanation")
+    st.caption(
+    "Understand which applicant characteristics increased or reduced "
+    "the model's estimated default risk."
+)
 
+    if reasons:
+      rows = [
+        {
+            "Feature": FRIENDLY.get(r["feature"], r["feature"]),
+            "Applicant value": LABELS.get(r["feature"], {}).get(
+                r["value"], fmt_value(r["value"])
+            ),
+            "Impact": float(r["shap_log_odds"]),
+            "Direction": (
+                "Increases risk"
+                if float(r["shap_log_odds"]) > 0
+                else "Reduces risk"
+            ),
+        }
+        for r in reasons
+    ]
+
+      df_reasons = pd.DataFrame(rows)
+
+    # Show the most influential features
+      plot_df = (
+        df_reasons.assign(
+            Magnitude=df_reasons["Impact"].abs()
+        )
+        .nlargest(8, "Magnitude")
+        .sort_values("Impact")
+    )
+
+    # Professional horizontal SHAP chart
+      colors = [
+        "#E05D5D" if value > 0 else "#20A37A"
+        for value in plot_df["Impact"]
+    ]
+
+      fig = go.Figure()
+  
+      fig.add_trace(go.Bar(
+        x=plot_df["Impact"],
+        y=plot_df["Feature"],
+        orientation="h",
+        marker=dict(
+            color=colors,
+            line=dict(width=0)
+        ),
+        customdata=plot_df[
+            ["Applicant value", "Direction"]
+        ].values,
+        hovertemplate=(
+            "<b>%{y}</b><br>"
+            "Applicant value: %{customdata[0]}<br>"
+            "Effect: %{customdata[1]}<br>"
+            "SHAP impact: %{x:.4f}"
+            "<extra></extra>"
+        ),
+    ))
+
+      fig.add_vline(
+        x=0,
+        line_width=1,
+        line_color="#888888",
+        line_dash="solid"
+    )
+
+      fig.update_layout(
+        title=dict(
+            text="What drives the default prediction?",
+            x=0.02,
+            font=dict(size=18)
+        ),
+        xaxis_title="SHAP impact (log-odds)",
+        yaxis_title="",
+        template="plotly_white",
+        height=max(350, len(plot_df) * 55),
+        margin=dict(l=15, r=20, t=65, b=45),
+        showlegend=False,
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        font=dict(
+            family="Arial",
+            size=12,
+            color="#334155"
+        ),
+        xaxis=dict(
+            zeroline=False,
+            gridcolor="#E2E8F0"
+        ),
+        yaxis=dict(
+            gridcolor="rgba(0,0,0,0)"
+        ),
+    )
+
+      st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"displayModeBar": False}
+    )
+
+      st.markdown("#### Feature contribution details")
+
+      display_df = df_reasons.copy()
+      display_df["Impact"] = display_df["Impact"].map(
+        lambda x: f"{x:+.4f}"
+    )
+
+      st.dataframe(
+        display_df[
+            ["Feature", "Applicant value", "Direction", "Impact"]
+        ],
+        hide_index=True,
+        use_container_width=True
+    )
+
+      st.caption(
+        "Positive SHAP values push the prediction towards default; "
+        "negative values push it away from default. Values are in log-odds."
+    )
+
+    else:
+      st.info("No feature explanations were returned for this prediction.")
+
+    
     # ---- model facts, from the API
     st.divider()
     st.subheader("About this model")
