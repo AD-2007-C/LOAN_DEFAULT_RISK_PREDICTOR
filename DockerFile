@@ -7,7 +7,7 @@
 #    Use the same Python minor version your pinned requirements.txt was built for
 #    (the version in runtime.txt / the Colab notebook). Override at build time with:
 #        docker build --build-arg PYTHON_VERSION=3.11 -t loan-api .
-ARG PYTHON_VERSION=3.12
+ARG PYTHON_VERSION=3.13
 FROM python:${PYTHON_VERSION}-slim
 
 # 2) Python settings that suit containers: logs appear immediately, no .pyc clutter.
