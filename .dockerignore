@@ -1,0 +1,15 @@
+# Things the backend image does not need. Keeping them out makes builds faster
+# and the image smaller, and stops secrets or data from leaking into it.
+.git
+.github
+.venv
+venv
+__pycache__
+*.pyc
+.ipynb_checkpoints
+.DS_Store
+.env
+*.csv
+Notebook
+frontend
+README.md

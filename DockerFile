@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+#
+# Builds an image that runs the FastAPI backend (backend/main.py).
+# Place this file in the REPO ROOT, next to requirements.txt and the backend/ folder.
+
+# 1) BASE IMAGE: a small Linux with Python already installed.
+#    Use the same Python minor version your pinned requirements.txt was built for
+#    (the version in runtime.txt / the Colab notebook). Override at build time with:
+#        docker build --build-arg PYTHON_VERSION=3.11 -t loan-api .
+ARG PYTHON_VERSION=3.12
+FROM python:${PYTHON_VERSION}-slim
+
+# 2) Python settings that suit containers: logs appear immediately, no .pyc clutter.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# 3) System library: XGBoost needs the OpenMP runtime, which "slim" images lack.
+#    Without this the app crashes on `import xgboost`.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 4) Install dependencies BEFORE copying your code. Docker caches each step, so
+#    when you only edit code, this slow step is reused instead of re-run.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# 5) Copy only what the API needs (see .dockerignore for what is left out).
+COPY backend ./backend
+
+# 6) Run as a normal user, not root: safer if the app were ever compromised.
+RUN useradd --create-home appuser
+USER appuser
+
+# 7) Hosting platforms (Render, Railway) tell the app which port to use through
+#    the PORT environment variable. Default to 8000 when running it locally.
+#    `sh -c` is needed so that ${PORT:-8000} gets expanded.
+EXPOSE 8000
+CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
