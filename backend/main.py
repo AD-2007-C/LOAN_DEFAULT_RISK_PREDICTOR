@@ -1,29 +1,31 @@
 """
-app.py - FastAPI service for the loan default model.
+main.py - FastAPI service for the loan default model (lives in backend/).
 
-Run:    uvicorn app:app --reload
+Run from the REPO ROOT:   uvicorn backend.main:app --reload
+or from backend/:         uvicorn main:app --reload
 Docs:   http://127.0.0.1:8000/docs
 
 Environment variables (all optional):
-    MODEL_PATH   default loan_defaulter_pipeline.joblib
-    META_PATH    default model_meta.json   (holds the decision threshold)
+    MODEL_PATH   default: loan_defaulter_pipeline.joblib next to this file
+    META_PATH    default: model_meta.json next to this file (holds the threshold)
     THRESHOLD    overrides the threshold from META_PATH (falls back to 0.5)
 """
 import json
 import os
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional, Union
+
+BASE_DIR = Path(__file__).resolve().parent
+# Makes `credit_features` importable (and unpicklable) no matter where uvicorn is started.
+sys.path.insert(0, str(BASE_DIR))
 
 import joblib
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-
-BASE_DIR = Path(__file__).resolve().parent
-# Makes `credit_features` importable (and unpicklable) no matter where uvicorn is started.
-sys.path.insert(0, str(BASE_DIR))
 
 from credit_features import (FEATURE_COLS, RAW_CAT_COLS, RAW_NUM_COLS,
                              CreditFeatureEngineer)
@@ -36,8 +38,8 @@ from credit_features import (FEATURE_COLS, RAW_CAT_COLS, RAW_NUM_COLS,
 sys.modules["__main__"].CreditFeatureEngineer = CreditFeatureEngineer
 # ------------------------------------------------------------------------------
 
-MODEL_PATH = os.environ.get("MODEL_PATH", "loan_defaulter_pipeline.joblib")
-META_PATH = os.environ.get("META_PATH", "model_meta.json")
+MODEL_PATH = os.environ.get("MODEL_PATH", str(BASE_DIR / "loan_defaulter_pipeline.joblib"))
+META_PATH = os.environ.get("META_PATH", str(BASE_DIR / "model_meta.json"))
 
 try:  # explanations are optional: the API still works without shap installed
     import shap
@@ -65,6 +67,7 @@ async def lifespan(app: FastAPI):
     columns = pipe.named_steps["preprocess"]
     encoder = columns.named_transformers_["cat"].named_steps["onehot"]
 
+    app.state.meta = meta
     app.state.pipe = pipe
     app.state.prep = pipe[:-1]  # everything except the model
     app.state.threshold = float(os.environ.get("THRESHOLD", meta.get("threshold", 0.5)))
@@ -145,6 +148,14 @@ def health():
 def schema():
     """Valid values for each categorical field, read from the fitted encoder."""
     return app.state.allowed
+
+
+@app.get("/model-info")
+def model_info():
+    """Version, threshold, scope and held-out test metrics (single source of truth for the UI)."""
+    meta = app.state.meta
+    return {"model_version": app.state.version, "threshold": app.state.threshold,
+            **{k: meta[k] for k in ("scope", "test_metrics", "cost_fn", "cost_fp") if k in meta}}
 
 
 @app.post("/predict", response_model=Prediction)
