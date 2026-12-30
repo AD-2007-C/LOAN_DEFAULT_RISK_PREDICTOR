@@ -21,6 +21,10 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+BASE_DIR = Path(__file__).resolve().parent
+# Makes `credit_features` importable (and unpicklable) no matter where uvicorn is started.
+sys.path.insert(0, str(BASE_DIR))
+
 from credit_features import (FEATURE_COLS, RAW_CAT_COLS, RAW_NUM_COLS,
                              CreditFeatureEngineer)
 
