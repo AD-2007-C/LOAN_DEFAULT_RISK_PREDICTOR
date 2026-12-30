@@ -1,156 +1,436 @@
 # 🏦 Loan Default Risk Predictor
 
-An end-to-end machine learning project that estimates the probability a loan will default and **explains which factors pushed that estimate up or down**. It covers the full path: data audit, model, explainable API and a web app.
+An end-to-end machine learning application that predicts loan default probability and explains individual predictions using SHAP.
 
-| | |
-|---|---|
-| **Live demo** | 🔧 FILL: your Streamlit link |
-| **API docs** | https://loandefaultriskpredictor-production.up.railway.app/docs |
-| **Stack** | Python · pandas · scikit-learn · XGBoost · SHAP · FastAPI · Streamlit · Railway |
+**[🚀 Live Demo](https://loandefaultriskpredictor-hdl75ofdxggtywdj2ghnxm.streamlit.app/)** | **[📘 API Documentation](https://loan-default-risk-predictor-withdocker.onrender.com/docs)** | **[💻 GitHub Repository](https://github.com/AD-2007-C/LOAN_DEFAULT_RISK_PREDICTOR)**
 
-> Educational project. It is not a real lending decision tool.
+**Tech Stack:** Python · Pandas · scikit-learn · XGBoost · SHAP · FastAPI · Streamlit · Plotly · Docker
 
----
+> Educational machine learning project. Not intended for real-world lending decisions.
+Overview
 
-## The key finding: a data artifact inflated my first model
+The application accepts an applicant's financial and credit-profile information and returns:
 
-My first version scored **ROC-AUC ≈ 0.87** with 0.74 precision and 0.69 recall. Those numbers did not hold up.
+Estimated probability of loan default.
 
-While auditing missing values I found that the dataset has three very different groups of rows:
+A model-generated decision based on a cost-sensitive threshold.
 
-| Group | Rows | Default rate | What is blank |
-|---|---:|---:|---|
-| Complete applications | 124,437 | 16.3% | nothing relevant |
-| No income recorded | 9,135 | 13.4% | debt-to-income (99% of these rows) |
-| **No property value** | **15,098** | **100%** | LTV, debt-to-income, `rate_of_interest`, `Upfront_charges`, `Interest_rate_spread` (all 100%) |
+A risk classification relative to that threshold.
 
-That is 148,670 rows overall, with a 24.6% default rate. Every one of the 15,098 "no property value" rows is a default, and together they hold about **41% of all defaulters**. A real loan portfolio does not behave like this, so I treated the block as a **recording artifact, not credit risk**. A model can score well simply by noticing which fields are blank.
+SHAP-based explanations showing which applicant features increased or decreased the prediction.
 
-I tested this directly on the validation set, using the same model scored on different slices:
+The application separates the user interface from the prediction service, allowing the model to be accessed independently through a REST API.
 
-| Scored on | Rows | ROC-AUC | PR-AUC |
-|---|---:|---:|---:|
-| All validation rows (my original headline) | 29,734 | 0.869 | 0.807 |
-| Only rows with real `LTV` and `dtir1` | 24,945 | **0.783** | 0.548 |
-| Only rows with blank fields | 4,789 | 0.978 | 0.991 |
-| Model **trained** on complete rows, scored on complete rows | 24,945 | 0.785 | 0.552 |
+Architecture
 
-Two more signals pointed the same way:
-
-- The model scored 0.978 on the blank rows, which is far too easy to be real credit signal.
-- The SHAP weight of `LTV` fell from 0.978 to 0.488 once the blank rows were removed from the evaluation.
-
-Training on complete rows only costs nothing on the realistic use case (0.783 vs 0.785), so the final model is **scoped to applications with income, property value and debt-to-income on file**. Everything below reports the honest, scoped numbers.
-
-Earlier in the project I had already removed three columns (`rate_of_interest`, `Upfront_charges`, `Interest_rate_spread`) because their missingness tracked the outcome.
-
-## Results
-
-Evaluated on a held-out test set (about 25,000 rows) that was never used for training, early stopping, model selection or choosing the threshold. The split is 60/20/20 and stratified.
-
-| Metric | Value |
-|---|---|
-| ROC-AUC | 🔧 FILL: test ROC-AUC |
-| PR-AUC (default rate on these rows is about 16%) | 🔧 FILL: test PR-AUC |
-
-A ROC-AUC in the high 0.70s is realistic for default prediction from application-time data alone, because much of what causes a default (job loss, illness, house prices) happens after the loan is issued. Results in the 0.90s on this kind of task usually point to leakage, which is exactly what the earlier 0.87 turned out to be.
-
-XGBoost, a neural network and logistic regression were compared on the validation set, and XGBoost is the model deployed. 🔧 FILL: one-line result, for example "XGBoost 0.78 vs logistic regression 0.77".
-
-**Ranking quality:** 🔧 FILL: one sentence from your decile lift table, for example "the riskiest 20% of applicants contain X% of all defaulters (Y× lift)".
-
-**Decision threshold:** applications are flagged for review when the predicted probability is at least 🔧 FILL: your threshold. It was chosen on the validation set by minimising expected cost, assuming a missed defaulter costs 🔧 FILL: your cost ratio times a wrongly flagged good borrower. Precision and recall depend on this choice, so I don't quote them as single numbers.
-
-## How it works
-
-```mermaid
 flowchart LR
-  U[User] --> S[Streamlit app]
-  S -->|POST predict| A[FastAPI backend]
-  A --> P[Pipeline: features, preprocessing, XGBoost]
-  A --> H[SHAP explainer]
-  P --> A
-  H --> A
-  A -->|probability, decision, reasons| S
-```
+    U[Applicant] --> S[Streamlit Frontend]
+    S -->|POST /predict| A[FastAPI Backend]
+    A --> F[Feature Engineering]
+    F --> P[Preprocessing Pipeline]
+    P --> X[XGBoost Model]
+    X --> R[Default Probability]
+    X --> H[SHAP Explainer]
+    R --> O[Decision and Probability]
+    H --> O
+    O --> S
 
-1. **Scope:** applications with `LTV`, `dtir1` (debt-to-income) and `income` recorded. Anything else is out of scope and belongs in manual review.
-2. **Features:** loan amount, monthly income, term, LTV, debt-to-income, credit score, negative amortization, loan limit, pre-approval status, age group, loan purpose and credit worthiness, plus engineered ratios: loan to annual income and monthly principal to income.
-3. **Model:** XGBoost with early stopping on a validation set. Class weights are not used, so the predicted probabilities stay close to real default rates.
-4. **One pipeline:** feature engineering, imputation and encoding are all inside a single scikit-learn pipeline (`backend/credit_features.py`), so the API applies exactly the same transformations as training.
-5. **Explainability:** every prediction returns its top SHAP factors, with one-hot columns grouped back into the original field (all the loan-purpose columns count as one factor).
+Technology stack
 
-## API
+Component
 
-`POST /predict`
+Technology
 
-```bash
-curl -X POST https://loandefaultriskpredictor-production.up.railway.app/predict \
+Language
+
+Python
+
+Data processing
+
+Pandas, NumPy
+
+Machine learning
+
+scikit-learn, XGBoost
+
+Explainable AI
+
+SHAP
+
+Backend
+
+FastAPI, Pydantic
+
+Frontend
+
+Streamlit
+
+Visualizations
+
+Plotly
+
+Model persistence
+
+Joblib
+
+Containerization
+
+Docker
+
+Deployment
+
+Render, Streamlit Community Cloud
+
+Machine Learning
+
+Model development
+
+The training workflow includes:
+
+Exploratory data analysis and data-quality checks.
+
+Missing-value and feature analysis.
+
+Feature engineering.
+
+Categorical encoding and numerical preprocessing.
+
+Model comparison and validation.
+
+Final model training and held-out test evaluation.
+
+Threshold selection using an explicit misclassification-cost assumption.
+
+The deployed model is an XGBoost binary classifier.
+
+Feature engineering
+
+The pipeline creates additional financial indicators from the applicant's original inputs.
+
+Engineered feature
+
+Calculation
+
+Annual income
+
+Monthly income × 12
+
+Loan-to-income ratio
+
+Loan amount / Annual income
+
+Principal-to-income ratio
+
+(Loan amount / Loan term) / Monthly income
+
+These transformations are implemented in backend/credit_features.py and are included in the saved scikit-learn pipeline. This ensures that training and inference use the same feature transformations.
+
+Prediction scope
+
+The deployed model is scoped to applications with the required financial information recorded:
+
+Loan-to-value ratio (LTV)
+
+Debt-to-income ratio (DTI)
+
+Income
+
+Applications outside this scope should be referred for manual review rather than treated as valid model predictions.
+
+Model Evaluation
+
+The deployed model metadata records the following results on a held-out test set.
+
+Metric
+
+Result
+
+ROC-AUC
+
+0.7801
+
+PR-AUC / Average Precision
+
+0.5358
+
+Test observations
+
+24,818
+
+Model version
+
+v2-complete-rows
+
+The test set is separate from the validation data used for model selection and threshold selection.
+
+Decision threshold
+
+The deployed decision threshold is 0.37.
+
+Threshold selection uses an assumed cost ratio:
+
+False negative (missed defaulter): 5
+
+False positive (incorrectly flagged borrower): 1
+
+The threshold is selected on validation data by minimizing the specified expected misclassification cost.
+
+A prediction at or above the threshold is flagged for review. A prediction below it receives the model's APPROVE output.
+
+The threshold is a configurable modelling decision, not a universal lending standard.
+
+Explainable AI with SHAP
+
+The application uses shap.TreeExplainer to explain individual XGBoost predictions.
+
+For each prediction, the backend:
+
+Transforms the applicant's inputs using the fitted preprocessing pipeline.
+
+Calculates SHAP contributions.
+
+Groups one-hot encoded categorical contributions back into their original features.
+
+Returns the most influential factors through the API.
+
+The frontend visualizes these contributions using an interactive Plotly bar chart.
+
+Positive SHAP contributions push the model prediction towards default.
+
+Negative SHAP contributions push the prediction away from default.
+
+This provides an interpretable view of why the model produced a particular estimate.
+
+Application Features
+
+Applicant input interface
+
+The Streamlit application accepts:
+
+Loan amount
+
+Monthly income
+
+Loan term
+
+Credit score
+
+Loan-to-value ratio
+
+Debt-to-income ratio
+
+Negative amortization
+
+Loan limit
+
+Age group
+
+Loan purpose
+
+Pre-approval status
+
+Credit worthiness
+
+Categorical options are fetched dynamically from the backend rather than independently hardcoded in the frontend.
+
+Risk assessment
+
+After submission, the application displays the estimated default probability, decision, threshold and risk classification.
+
+Feature-level explanations
+
+A SHAP visualization presents the most influential factors, with a contribution table showing the applicant values and direction of impact.
+
+REST API
+
+The FastAPI service exposes the following endpoints:
+
+Endpoint
+
+Method
+
+Purpose
+
+/health
+
+GET
+
+Service status, model version and explanation availability
+
+/schema
+
+GET
+
+Valid categorical input values
+
+/model-info
+
+GET
+
+Model version, threshold, scope and test metrics
+
+/predict
+
+POST
+
+Default probability, decision and SHAP explanations
+
+Interactive API documentation:
+
+Open Swagger UI
+
+Example prediction request
+
+curl -X POST \
+  https://loan-default-risk-predictor-withdocker.onrender.com/predict \
   -H "Content-Type: application/json" \
-  -d '{"loan_amount": 250000, "income": 6000, "term": 360, "Credit_Score": 720,
-       "LTV": 78.5, "dtir1": 36, "Neg_ammortization": "not_neg", "age": "35-44",
-       "loan_purpose": "p1", "loan_limit": "cf", "approv_in_adv": "nopre"}'
-```
+  -d '{
+    "loan_amount": 250000,
+    "income": 6000,
+    "term": 360,
+    "Credit_Score": 720,
+    "LTV": 78.5,
+    "dtir1": 36,
+    "Neg_ammortization": "not_neg",
+    "age": "35-44",
+    "loan_purpose": "p1",
+    "loan_limit": "cf",
+    "approv_in_adv": "nopre",
+    "Credit_Worthiness": "l1"
+  }'
 
-Example response shape (values are illustrative):
+Example response structure (illustrative values):
 
-```json
 {
   "default_probability": 0.14,
   "decision": "APPROVE",
-  "threshold": 0.20,
+  "threshold": 0.37,
   "model_version": "v2-complete-rows",
   "reasons": [
-    {"feature": "LTV", "value": 78.5, "shap_log_odds": 0.31, "effect": "raises risk"}
+    {
+      "feature": "LTV",
+      "value": 78.5,
+      "shap_log_odds": 0.31,
+      "effect": "raises risk"
+    }
   ]
 }
-```
 
-| Endpoint | Purpose |
-|---|---|
-| `POST /predict` | Probability, decision and top risk factors |
-| `GET /schema` | Valid values for each categorical field |
-| `GET /model-info` | Model version, threshold, scope and test metrics |
-| `GET /health` | Service status |
+Repository Structure
 
-`LTV`, `dtir1` and `income` are required. Unknown category values return a clear `422` error that lists the allowed values.
+LOAN_DEFAULT_RISK_PREDICTOR/
+│
+├── backend/
+│   ├── main.py
+│   ├── credit_features.py
+│   ├── model_meta.json
+│   └── loan_defaulter_pipeline.joblib
+│
+├── frontend/
+│   ├── app.py
+│   └── requirements.txt
+│
+├── Loan_Defaulter_BinaryClassifier_new.ipynb
+├── DockerFile
+├── requirements.txt
+├── runtime.txt
+└── README.md
 
-## Repository layout
+Run Locally
 
-```
-backend/    FastAPI service, model pipeline, feature code, model metadata
-frontend/   Streamlit app (dropdowns and metrics are read from the API)
-Notebook/   Full analysis: EDA, leakage audit, ablations, modelling, SHAP
-```
+1. Clone the repository
 
-## Run locally
+git clone https://github.com/AD-2007-C/LOAN_DEFAULT_RISK_PREDICTOR.git
 
-```bash
+cd LOAN_DEFAULT_RISK_PREDICTOR
+
+2. Set up the backend
+
+python3.12 -m venv .venv
+
+source .venv/bin/activate
+
+pip install --upgrade pip
 pip install -r requirements.txt
-uvicorn backend.main:app --reload            # http://127.0.0.1:8000/docs
 
-# in a second terminal
-pip install streamlit requests
+Start the FastAPI service from the repository root:
+
+uvicorn backend.main:app --reload
+
+The API will be available at:
+
+http://127.0.0.1:8000
+
+Swagger documentation:
+
+http://127.0.0.1:8000/docs
+
+3. Set up the frontend
+
+Open a second terminal:
+
+cd LOAN_DEFAULT_RISK_PREDICTOR
+
+source .venv/bin/activate
+
+pip install streamlit requests plotly
+
+Run the Streamlit application:
+
 API_URL=http://127.0.0.1:8000 streamlit run frontend/app.py
-```
 
-## Limitations and responsible use
+The frontend will connect to the local FastAPI backend.
 
-- The model does not score applications with missing property value or income, because the data for those rows looks unreliable.
-- `age` is a sensitive attribute in lending and is currently one of the inputs. I have not yet audited error rates across age groups.
-- The data covers a single year and I used a random split, so I could not test for drift over time.
-- It is one public dataset. A real lender would need to validate the model on its own data and monitor it in production.
-- The `Credit_Worthiness` field comes from the dataset and its origin is undocumented, so its contribution should be treated with caution.
-- The API has no authentication, which is fine for a demo but not for production.
+Deployment
 
-## What I would do next
+The project uses two independently deployed services:
 
-Calibration plot, a fairness audit across more groups, drift monitoring on input features, and checking extra columns such as property value and occupancy type through the same leakage audit before using them.
+Service
 
-## Data
+Platform
 
-🔧 FILL: link to the dataset source (Loan_Default.csv). The raw CSV is not included in this repository.
+FastAPI prediction API
 
----
+Render
 
-Built by [AD-2007-C](https://github.com/AD-2007-C).
+Streamlit web application
+
+Streamlit Community Cloud
+
+The frontend communicates with the backend through the API_URL environment variable.
+
+The backend is containerized using Docker, with the model pipeline and metadata loaded during application startup.
+
+Limitations and Responsible Use
+
+The model is trained on a public dataset and has not been validated on a real lender's portfolio.
+
+The model only supports applications within its defined input scope.
+
+Age is included as a model feature; fairness and error rates across demographic groups require further auditing.
+
+The dataset covers a limited time period, and temporal drift has not been fully evaluated.
+
+The provenance of some dataset fields, including credit worthiness, is not fully documented.
+
+The API currently does not implement authentication or authorization.
+
+SHAP explanations describe the model's behavior; they do not establish causation.
+
+This project is intended for experimentation and demonstration, not actual credit approval or rejection.
+
+Future Improvements
+
+Probability calibration and reliability analysis.
+
+Fairness and subgroup performance audits.
+
+Temporal validation and drift monitoring.
+
+API authentication and rate limiting.
+
+Automated model and API testing.
+
+Production monitoring and model-version tracking.
+
+Built by AD-2007-C.
